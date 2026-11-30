@@ -1,0 +1,50 @@
+{
+  "expo": {
+    "name": "Erase Meta",
+    "slug": "erasemeta",
+    "scheme": "erasemeta",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "icon": "./assets/icon.png",
+    "backgroundColor": "#060d24",
+    "runtimeVersion": {
+      "policy": "1.0.0"
+    },
+    "updates": {
+      "enabled": true,
+      "checkAutomatically": "NEVER",
+      "fallbackToCacheTimeout": 0
+    },
+    "ios": {
+      "supportsTablet": false,
+      "requireFullScreen": true,
+      "bundleIdentifier": "com.yathz.erasemeta",
+      "buildNumber": "1",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSPhotoLibraryAddUsageDescription": "Erase Meta saves your cleaned photos to your library when you choose Save Image."
+      }
+    },
+    "android": {
+      "package": "com.yathz.erasemeta",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0a1a8f"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "expo-status-bar",
+      "expo-sharing",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Erase Meta opens the photos you choose so it can remove their embedded metadata. Photos are processed only on your device.",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ]
+    ]
+  }
+}
