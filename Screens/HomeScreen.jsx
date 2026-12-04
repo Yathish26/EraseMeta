@@ -18,6 +18,8 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as Sharing from 'expo-sharing';
+import { File, Paths } from 'expo-file-system';
+import { zipSync } from 'fflate';
 import { APP_VERSION } from '../version';
 import {
   GlassContainer,
@@ -153,56 +155,97 @@ function Backdrop({ image }) {
   );
 }
 
+const MAX_PHOTOS = 20;
+
 export default function HomeScreen() {
-  const [original, setOriginal] = useState(null);
-  const [cleaned, setCleaned] = useState(null);
+  // Each picked photo: { uri, found (see summarizeExif), cleaned (uri or null) }.
+  const [items, setItems] = useState([]);
+  const [selected, setSelected] = useState(0);
   const [loading, setLoading] = useState(false);
-  // Image shown blurred in the background; cleared on Remove (fades back to blue).
-  const [backdrop, setBackdrop] = useState(null);
-  // Summary of metadata found in the picked photo (see summarizeExif).
-  const [found, setFound] = useState(null);
+  // While cleaning a batch: { done, total }.
+  const [progress, setProgress] = useState(null);
+
+  const current = items[selected] ?? null;
+  const original = current?.uri ?? null;
+  const cleaned = current?.cleaned ?? null;
+  const found = current?.found ?? null;
+  const isBatch = items.length > 1;
+  const allCleaned = items.length > 0 && items.every((i) => i.cleaned);
+  const remaining = items.filter((i) => !i.cleaned).length;
 
   // The system photo picker runs out-of-process, so no photo-library permission
   // prompt is needed (Apple prefers apps not to ask for access they don't need).
-  const pickImage = async () => {
+  // append = true adds to the current set instead of replacing it.
+  const pickImage = async (append = false) => {
+    const keep = append ? items : [];
+    const room = MAX_PHOTOS - keep.length;
+    if (room <= 0) {
+      Alert.alert('Limit reached', `You can clean up to ${MAX_PHOTOS} photos at a time.`);
+      return;
+    }
+
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsEditing: false,
+        allowsMultipleSelection: true,
+        selectionLimit: room,
+        orderedSelection: true,
         quality: 1,
         exif: true,
       });
 
-      if (!result.canceled && result.assets[0]) {
-        const asset = result.assets[0];
-        setOriginal(asset.uri);
-        setBackdrop(asset.uri);
-        setFound(summarizeExif(asset.exif));
-        setCleaned(null);
+      if (!result.canceled && result.assets?.length) {
+        const existing = new Set(keep.map((i) => i.uri));
+        const picked = result.assets
+          .filter((a) => !existing.has(a.uri))
+          .slice(0, room)
+          .map((a) => ({ uri: a.uri, found: summarizeExif(a.exif), cleaned: null }));
+
+        if (picked.length === 0) return;
+        setItems([...keep, ...picked]);
+        setSelected(keep.length);
       }
     } catch {
       Alert.alert('Error', 'Could not open your photos.');
     }
   };
 
-  const cleanImage = async () => {
-    if (!original) return;
+  const cleanImages = async () => {
+    const todo = items.map((item, index) => ({ item, index })).filter(({ item }) => !item.cleaned);
+    if (todo.length === 0) return;
 
-    try {
-      setLoading(true);
+    setLoading(true);
+    setProgress({ done: 0, total: todo.length });
+    let failed = 0;
 
-      // Re-encoding to a new PNG writes only pixel data; the original's
-      // embedded metadata is not carried over.
-      const result = await ImageManipulator.manipulateAsync(original, [], {
-        compress: 1,
-        format: ImageManipulator.SaveFormat.PNG,
-      });
+    for (const [n, { item, index }] of todo.entries()) {
+      try {
+        // Re-encoding to a new PNG writes only pixel data; the original's
+        // embedded metadata is not carried over.
+        const result = await ImageManipulator.manipulateAsync(item.uri, [], {
+          compress: 1,
+          format: ImageManipulator.SaveFormat.PNG,
+        });
+        setItems((prev) =>
+          prev.map((p, i) => (i === index && p.uri === item.uri ? { ...p, cleaned: result.uri } : p))
+        );
+      } catch {
+        failed += 1;
+      }
+      setProgress({ done: n + 1, total: todo.length });
+    }
 
-      setCleaned(result.uri);
-    } catch (error) {
-      Alert.alert('Error', 'Could not process this image.');
-    } finally {
-      setLoading(false);
+    setLoading(false);
+    setProgress(null);
+
+    if (failed > 0) {
+      Alert.alert(
+        'Error',
+        failed === todo.length
+          ? `Could not process ${failed === 1 ? 'this image' : 'these images'}.`
+          : `${failed} of ${todo.length} images could not be processed.`
+      );
     }
   };
 
@@ -211,7 +254,6 @@ export default function HomeScreen() {
 
     try {
       const available = await Sharing.isAvailableAsync();
-
       if (available) {
         await Sharing.shareAsync(cleaned);
       } else {
@@ -222,11 +264,55 @@ export default function HomeScreen() {
     }
   };
 
+  // The share sheet only takes one file, so a batch is packed into a single
+  // .zip and shared once (Save to Files, AirDrop, Mail, etc.).
+  const [saving, setSaving] = useState(false);
+  const saveAll = async () => {
+    const uris = items.map((i) => i.cleaned).filter(Boolean);
+    if (uris.length === 0) return;
+
+    try {
+      setSaving(true);
+
+      const available = await Sharing.isAvailableAsync();
+      if (!available) {
+        Alert.alert('Sharing unavailable');
+        return;
+      }
+
+      const entries = {};
+      for (const [n, uri] of uris.entries()) {
+        const name = `EraseMeta-${String(n + 1).padStart(2, '0')}.png`;
+        entries[name] = await new File(uri).bytes();
+      }
+
+      // level 0 = store only: PNGs are already compressed, so this is fast.
+      const zipped = zipSync(entries, { level: 0 });
+
+      const zipFile = new File(Paths.cache, `EraseMeta-${Date.now()}.zip`);
+      await zipFile.write(zipped);
+
+      await Sharing.shareAsync(zipFile.uri, {
+        mimeType: 'application/zip',
+        UTI: 'public.zip-archive',
+        dialogTitle: 'Save cleaned images',
+      });
+    } catch {
+      Alert.alert('Error', 'Could not create the zip file.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Remove the photo being viewed; the backdrop fades out when none are left.
+  const removeCurrent = () => {
+    setItems((prev) => prev.filter((_, i) => i !== selected));
+    setSelected((s) => Math.max(0, Math.min(s, items.length - 2)));
+  };
+
   const reset = () => {
-    setOriginal(null);
-    setCleaned(null);
-    setBackdrop(null);
-    setFound(null);
+    setItems([]);
+    setSelected(0);
   };
 
   const hero = (
@@ -264,7 +350,7 @@ export default function HomeScreen() {
   return (
     <View className="flex-1">
       <StatusBar style="light" />
-      <Backdrop image={backdrop} />
+      <Backdrop image={original} />
 
       <SafeAreaView className="flex-1" edges={['top']}>
         <ScrollView
@@ -291,18 +377,29 @@ export default function HomeScreen() {
           {/* Upload section */}
           <View className="px-6">
             <View className="flex-row justify-between items-center mb-3">
-              <Text className="text-lg font-bold text-white">Your image</Text>
+              <Text className="text-lg font-bold text-white">
+                {isBatch ? `Your images (${items.length})` : 'Your image'}
+              </Text>
 
               {original && (
-                <Pressable onPress={reset}>
-                  <Glass radius={999} interactive style={{ paddingHorizontal: 14, paddingVertical: 6 }}>
-                    <Text className="text-white font-semibold text-xs">Remove</Text>
-                  </Glass>
-                </Pressable>
+                <View className="flex-row gap-2">
+                  {isBatch && (
+                    <Pressable onPress={reset} disabled={loading}>
+                      <Glass radius={999} interactive style={{ paddingHorizontal: 14, paddingVertical: 6 }}>
+                        <Text className="text-white font-semibold text-xs">Clear all</Text>
+                      </Glass>
+                    </Pressable>
+                  )}
+                  <Pressable onPress={isBatch ? removeCurrent : reset} disabled={loading}>
+                    <Glass radius={999} interactive style={{ paddingHorizontal: 14, paddingVertical: 6 }}>
+                      <Text className="text-white font-semibold text-xs">Remove</Text>
+                    </Glass>
+                  </Pressable>
+                </View>
               )}
             </View>
 
-            <Pressable onPress={pickImage}>
+            <Pressable onPress={() => pickImage()} disabled={loading}>
               <Glass radius={32} interactive={!original}>
                 {original ? (
                   <Image
@@ -320,16 +417,60 @@ export default function HomeScreen() {
                     </Glass>
 
                     <Text className="text-white text-lg font-bold">
-                      Select an image
+                      Select images
                     </Text>
 
                     <Text className="text-white/60 text-sm mt-2 text-center">
-                      Tap anywhere to choose a photo from your gallery
+                      Tap anywhere to choose one or more photos from your gallery
                     </Text>
                   </View>
                 )}
               </Glass>
             </Pressable>
+
+            {/* Thumbnails: switch between picked photos, or add more */}
+            {original && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ marginTop: 12 }}
+                contentContainerStyle={{ gap: 10, paddingVertical: 2 }}
+              >
+                {items.map((item, index) => (
+                  <Pressable key={item.uri} onPress={() => setSelected(index)}>
+                    <View
+                      style={{
+                        width: 64,
+                        height: 64,
+                        borderRadius: 16,
+                        overflow: 'hidden',
+                        borderWidth: 2,
+                        borderColor: index === selected ? '#fff' : 'transparent',
+                      }}
+                    >
+                      <Image source={{ uri: item.uri }} style={{ width: '100%', height: '100%' }} />
+                      {item.cleaned && (
+                        <View style={{ position: 'absolute', right: 3, bottom: 3 }}>
+                          <Ionicons name="checkmark-circle" size={18} color="#6ee7b7" />
+                        </View>
+                      )}
+                    </View>
+                  </Pressable>
+                ))}
+
+                {items.length < MAX_PHOTOS && (
+                  <Pressable onPress={() => pickImage(true)} disabled={loading}>
+                    <Glass
+                      radius={16}
+                      interactive
+                      style={{ width: 64, height: 64, alignItems: 'center', justifyContent: 'center' }}
+                    >
+                      <Ionicons name="add" size={26} color="#fff" />
+                    </Glass>
+                  </Pressable>
+                )}
+              </ScrollView>
+            )}
 
             {/* Metadata found in the picked photo */}
             {original && found && (
@@ -337,6 +478,11 @@ export default function HomeScreen() {
                 <View className="flex-row items-center justify-between">
                   <Text className="text-white font-bold">
                     {cleaned ? 'Metadata removed' : 'Metadata found'}
+                    {isBatch && (
+                      <Text className="text-white/60 font-normal text-xs">
+                        {`  ·  Photo ${selected + 1} of ${items.length}`}
+                      </Text>
+                    )}
                   </Text>
                   <Text className="text-white/60 text-xs">
                     {found.count} {found.count === 1 ? 'field' : 'fields'}
@@ -371,20 +517,27 @@ export default function HomeScreen() {
             )}
 
             {/* Clean button */}
-            {original && !cleaned && (
+            {original && !allCleaned && (
               <View className="mt-5">
                 <GlassButton
-                  onPress={cleanImage}
+                  onPress={cleanImages}
                   disabled={loading}
                   tint="rgba(37,99,235,0.75)"
                 >
                   {loading ? (
-                    <ActivityIndicator color="white" />
+                    <View className="flex-row items-center gap-2">
+                      <ActivityIndicator color="white" />
+                      {progress && progress.total > 1 && (
+                        <Text className="text-white font-semibold">
+                          Cleaning {Math.min(progress.done + 1, progress.total)} of {progress.total}
+                        </Text>
+                      )}
+                    </View>
                   ) : (
                     <View className="flex-row items-center gap-2">
                       <Ionicons name="sparkles" size={18} color="#fff" />
                       <Text className="text-white font-bold text-base">
-                        Clean Image
+                        {remaining > 1 ? `Clean ${remaining} Images` : 'Clean Image'}
                       </Text>
                     </View>
                   )}
@@ -429,16 +582,31 @@ export default function HomeScreen() {
                     <View className="flex-row items-center gap-2">
                       <Ionicons name="share-outline" size={18} color="#fff" />
                       <Text className="text-white font-bold">
-                        Share Cleaned Image
+                        {isBatch ? 'Share This Image' : 'Share Cleaned Image'}
                       </Text>
                     </View>
                   </GlassButton>
 
-                  <GlassButton onPress={pickImage}>
+                  {isBatch && allCleaned && (
+                    <GlassButton onPress={saveAll} disabled={saving} tint="rgba(37,99,235,0.5)">
+                      {saving ? (
+                        <ActivityIndicator color="white" />
+                      ) : (
+                        <View className="flex-row items-center gap-2">
+                          <Ionicons name="archive-outline" size={18} color="#fff" />
+                          <Text className="text-white font-bold">
+                            Save All {items.length} as Zip
+                          </Text>
+                        </View>
+                      )}
+                    </GlassButton>
+                  )}
+
+                  <GlassButton onPress={() => pickImage()} disabled={loading}>
                     <View className="flex-row items-center gap-2">
-                      <Ionicons name="image-outline" size={18} color="#fff" />
+                      <Ionicons name="images-outline" size={18} color="#fff" />
                       <Text className="text-white font-bold">
-                        Choose Another Image
+                        Choose Other Images
                       </Text>
                     </View>
                   </GlassButton>
